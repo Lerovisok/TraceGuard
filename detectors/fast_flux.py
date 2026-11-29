@@ -1,184 +1,237 @@
-"""Detect single-flux and double-flux DNS hosting."""
+"""Detect TLS C2 indicators: SNI/certificate mismatch and DGA certificates."""
 
 from __future__ import annotations
 
-from collections import Counter
-from typing import Any, Dict, List, Tuple
+import re
+from typing import List, Optional
 
 from ..context import AnalysisContext
-from ..features import median, registrable_domain
+from ..features import is_ip_address, normalize_domain, registrable_domain
 from ..models import Alert
-from ..parsers import answer_ips
-from ..util import clamp, ips_to_networks
-from .base import Detector, score_to_severity
+from .base import Detector
+from .dga import DGADetector
+
+_CN_RE = re.compile(r"(?:^|[,/])\s*CN\s*=\s*([^,/]+)", re.IGNORECASE)
+_DOMAIN_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9_*-]+\.)+[a-z]{2,}$", re.IGNORECASE)
 
 
-class FastFluxDetector(Detector):
-    id = "fast_flux"
-    config_key = "fast_flux"
-    name = "Fast Flux DNS"
-    description = "Detects domains returning many short-TTL IPs across networks (single flux) and rotating nameservers (double flux)."
-    rule_prefix = "TG-FAST-FLUX"
-    mitre_ids = ("T1568.001",)
+def extract_cn(subject: str) -> Optional[str]:
+    """Extract the common name from an X.509 subject string."""
+    if not subject:
+        return None
+    match = _CN_RE.search(subject)
+    if match:
+        return match.group(1).strip().strip('"')
+    if _DOMAIN_RE.match(subject.strip()):
+        return subject.strip()
+    return None
+
+
+def _cert_name_from_san(entry: str) -> Optional[str]:
+    text = str(entry).strip()
+    if ":" in text:
+        prefix, _, value = text.partition(":")
+        if prefix.strip().upper() in {"DNS", "HOSTNAME", "IP"}:
+            text = value.strip()
+    text = text.strip().strip('"')
+    return normalize_domain(text) or None
+
+
+def certificate_names(record) -> List[str]:
+    """Return the domain names asserted by a certificate record."""
+    names: List[str] = []
+    for entry in record.san or []:
+        name = _cert_name_from_san(entry)
+        if name and name not in names:
+            names.append(name)
+    cn = extract_cn(record.subject)
+    if cn:
+        normalized = normalize_domain(cn)
+        if normalized and normalized not in names:
+            names.append(normalized)
+    return [name for name in names if name and ("." in name or is_ip_address(name))]
+
+
+def cert_name_matches(server_name: str, cert_name: str) -> bool:
+    """Return True when an SNI is covered by a certificate name (including wildcards)."""
+    sni = normalize_domain(server_name)
+    name = normalize_domain(cert_name)
+    if not sni or not name:
+        return False
+    if name.startswith("*."):
+        suffix = name[2:]
+        return sni.endswith("." + suffix) and sni != suffix
+    return sni == name or sni.endswith("." + name)
+
+
+class TLSC2Detector(Detector):
+    id = "tls_c2"
+    config_key = "tls_c2"
+    name = "TLS C2"
+    description = "Finds TLS sessions where the SNI does not match the certificate, plus DGA domains using trusted CAs."
+    rule_prefix = "TG-TLS-C2"
+    mitre_ids = ("T1071.001", "T1090.004")
 
     def analyze(self, context: AnalysisContext) -> List[Alert]:
-        best: Dict[Tuple[str, str], Alert] = {}
-        for query, records in context.dns_by_query.items():
-            domain = registrable_domain(query)
-            if not domain:
-                continue
-            for alert in self._single_flux(query, domain, records):
-                self._keep_best(best, alert)
-            for alert in self._double_flux(query, domain, records):
-                self._keep_best(best, alert)
-        return list(best.values())
+        alerts: List[Alert] = []
+        dga_detector = DGADetector(self.full_config)
+        dga_threshold = float(self.cfg("dga_score_threshold", 0.62))
 
-    def _keep_best(self, best: Dict[Tuple[str, str], Alert], alert: Alert) -> None:
-        key = (alert.domain or "", alert.alert_type)
-        current = best.get(key)
-        if current is None or alert.confidence > current.confidence:
-            best[key] = alert
+        for record in context.ssl:
+            sni = normalize_domain(record.server_name)
+            subject = record.subject or ""
+            issuer = record.issuer or ""
+            cert_names = certificate_names(record)
+            issuer_lower = issuer.lower()
 
-    def _single_flux(self, query: str, domain: str, records) -> List[Alert]:
-        min_ip_count = int(self.cfg("min_ip_count", 5))
-        max_ttl = int(self.cfg("max_ttl", 300))
-        min_networks = int(self.cfg("min_networks", 3))
-        min_score = float(self.cfg("min_score", 0.50))
+            if self.cfg("alert_sni_mismatch", True) and sni and not is_ip_address(sni):
+                if cert_names and not any(cert_name_matches(sni, name) for name in cert_names):
+                    alerts.append(
+                        self.make_alert(
+                            rule_suffix="001",
+                            alert_type="tls_sni_mismatch",
+                            title=f"TLS SNI does not match certificate for {sni}",
+                            description=(
+                                f"The client requested {sni} but the server presented a "
+                                f"certificate for {', '.join(cert_names[:3])}. SNI/certificate "
+                                "mismatch can indicate domain fronting, a hijacked CDN, or C2 "
+                                "traffic hidden behind a legitimate-looking hostname."
+                            ),
+                            severity="high" if "let's encrypt" in issuer_lower else "medium",
+                            confidence=0.80,
+                            timestamp=record.ts,
+                            source_ip=record.src_ip,
+                            source_port=record.src_port,
+                            destination_ip=record.dst_ip,
+                            destination_port=record.dst_port,
+                            domain=sni,
+                            server_name=sni,
+                            evidence={
+                                "sni": sni,
+                                "subject": subject,
+                                "issuer": issuer,
+                                "cert_names": cert_names[:10],
+                                "ja3": record.ja3,
+                                "cipher": record.cipher,
+                            },
+                            recommendations=[
+                                "Inspect the destination IP and its hosting provider.",
+                                "Compare the certificate's SANs with the requested SNI.",
+                                "Hunt for other sessions presenting the same certificate or JA3.",
+                            ],
+                            references=["https://attack.mitre.org/techniques/T1090/004/"],
+                            log_source="ssl.log",
+                            tags=["tls", "sni", "domain_fronting"],
+                        )
+                    )
 
-        a_records = [record for record in records if (record.qtype or "").upper() in {"A", "AAAA"}]
-        if not a_records:
-            return []
+            if self.cfg("alert_letsencrypt_dga", True) and sni:
+                registrable = registrable_domain(sni)
+                score, features = dga_detector.score_domain(registrable)
+                if score >= dga_threshold and (
+                    "let's encrypt" in issuer_lower or "letsencrypt" in issuer_lower
+                ):
+                    alerts.append(
+                        self.make_alert(
+                            rule_suffix="002",
+                            alert_type="tls_letsencrypt_dga",
+                            title=f"Let's Encrypt certificate on suspected DGA domain {sni}",
+                            description=(
+                                f"{sni} scored {score:.2f} on the DGA model and uses a Let's "
+                                "Encrypt certificate. Free, automated certificates are routinely "
+                                "abused to make C2 endpoints look trustworthy."
+                            ),
+                            severity="high" if score >= 0.75 else "medium",
+                            confidence=min(0.95, 0.55 + score * 0.4),
+                            timestamp=record.ts,
+                            source_ip=record.src_ip,
+                            source_port=record.src_port,
+                            destination_ip=record.dst_ip,
+                            destination_port=record.dst_port,
+                            domain=sni,
+                            server_name=sni,
+                            evidence={
+                                "sni": sni,
+                                "registrable_domain": registrable,
+                                "issuer": issuer,
+                                "dga_score": round(score, 3),
+                                "dga_features": features,
+                            },
+                            recommendations=[
+                                f"Block {registrable} and inspect the TLS session metadata.",
+                                "Check passive DNS for other domains resolving to the same IP.",
+                                "Look for beaconing from the source to this destination.",
+                            ],
+                            references=["https://attack.mitre.org/techniques/T1071/001/"],
+                            log_source="ssl.log",
+                            tags=["tls", "letsencrypt", "dga"],
+                        )
+                    )
 
-        ips = {ip for record in a_records for ip in answer_ips(record)}
-        ttls = [ttl for record in a_records for ttl in record.ttls]
-        if not ips or not ttls:
-            return []
-        networks = ips_to_networks(ips)
-        median_ttl = median(ttls)
-        if len(ips) < min_ip_count or len(networks) < min_networks or median_ttl > max_ttl:
-            return []
+            if self.cfg("alert_missing_sni", False) and not sni and subject:
+                alerts.append(
+                    self.make_alert(
+                        rule_suffix="003",
+                        alert_type="tls_missing_sni",
+                        title="TLS session without Server Name Indication",
+                        description=(
+                            "A TLS handshake carried no SNI. Some malware and tunneling tools "
+                            "omit SNI to avoid domain-based logging, though this also occurs in "
+                            "legitimate software."
+                        ),
+                        severity="low",
+                        confidence=0.35,
+                        timestamp=record.ts,
+                        source_ip=record.src_ip,
+                        source_port=record.src_port,
+                        destination_ip=record.dst_ip,
+                        destination_port=record.dst_port,
+                        domain=extract_cn(subject),
+                        server_name=None,
+                        evidence={"subject": subject, "issuer": issuer, "ja3": record.ja3},
+                        recommendations=[
+                            "Confirm whether the source is expected to use SNI-less TLS.",
+                            "Pivot on the destination IP and JA3.",
+                        ],
+                        references=["https://attack.mitre.org/techniques/T1071/001/"],
+                        log_source="ssl.log",
+                        tags=["tls", "sni"],
+                    )
+                )
 
-        score = clamp(
-            0.40 * len(ips) / 20.0
-            + 0.30 * len(networks) / 8.0
-            + 0.30 * (1.0 - median_ttl / max(max_ttl, 1))
-        )
-        if score < min_score:
-            return []
-
-        severity = score_to_severity(score)
-        if len(ips) >= 10 or len(networks) >= 5:
-            severity = "high"
-        sample_ips = sorted(ips)[:10]
-        evidence: Dict[str, Any] = {
-            "query": query,
-            "query_count": len(a_records),
-            "unique_answer_ips": len(ips),
-            "unique_networks": len(networks),
-            "median_ttl": median_ttl,
-            "min_ttl": min(ttls),
-            "max_ttl": max(ttls),
-            "score": round(score, 3),
-            "sample_ips": sample_ips,
-            "sample_networks": networks[:10],
-        }
-        return [
-            self.make_alert(
-                rule_suffix="001",
-                alert_type="fast_flux_single",
-                title=f"Fast-flux network behind {query}",
-                description=(
-                    f"{query} resolved to {len(ips)} addresses across {len(networks)} "
-                    f"networks with a median TTL of {median_ttl:.0f}s. Rotating, short-lived "
-                    "answers are a hallmark of fast-flux C2 hosting."
-                ),
-                severity=severity,
-                confidence=clamp(0.50 + score * 0.45),
-                timestamp=self._first_ts(a_records),
-                source_ip=self._most_common(a_records, "src_ip"),
-                destination_ip=self._most_common(a_records, "dst_ip"),
-                destination_port=53,
-                domain=domain,
-                evidence=evidence,
-                recommendations=[
-                    f"Block or sinkhole {domain} and the resolved IP addresses.",
-                    "Pivot on the answer IPs to find other domains sharing the same fast-flux network.",
-                    "Check historical passive DNS for the domain and its nameservers.",
-                ],
-                references=["https://attack.mitre.org/techniques/T1568/001/"],
-                log_source="dns.log",
-                tags=["dns", "fast_flux", "availability"],
-            )
-        ]
-
-    def _double_flux(self, query: str, domain: str, records) -> List[Alert]:
-        min_ns_count = int(self.cfg("min_ns_count", 3))
-        max_ttl = int(self.cfg("max_ttl", 300))
-        min_score = float(self.cfg("min_score", 0.50))
-
-        ns_records = [record for record in records if (record.qtype or "").upper() == "NS"]
-        if not ns_records:
-            return []
-        nameservers = {name for record in ns_records for name in record.answers if name}
-        ttls = [ttl for record in ns_records for ttl in record.ttls]
-        if not nameservers or not ttls:
-            return []
-        median_ttl = median(ttls)
-        if len(nameservers) < min_ns_count or median_ttl > max_ttl:
-            return []
-
-        score = clamp(0.60 * len(nameservers) / 10.0 + 0.40 * (1.0 - median_ttl / max(max_ttl, 1)))
-        if score < min_score:
-            return []
-
-        severity = score_to_severity(score)
-        if len(nameservers) >= 6:
-            severity = "high"
-        evidence: Dict[str, Any] = {
-            "query": query,
-            "query_count": len(ns_records),
-            "unique_nameservers": len(nameservers),
-            "nameservers": sorted(nameservers)[:20],
-            "median_ttl": median_ttl,
-            "score": round(score, 3),
-        }
-        return [
-            self.make_alert(
-                rule_suffix="002",
-                alert_type="fast_flux_double",
-                title=f"Double-flux nameserver rotation for {query}",
-                description=(
-                    f"{query} uses {len(nameservers)} distinct nameservers with a median TTL "
-                    f"of {median_ttl:.0f}s. Rotating nameservers plus rotating A records is "
-                    "consistent with double-flux hosting."
-                ),
-                severity=severity,
-                confidence=clamp(0.50 + score * 0.45),
-                timestamp=self._first_ts(ns_records),
-                source_ip=self._most_common(ns_records, "src_ip"),
-                destination_ip=self._most_common(ns_records, "dst_ip"),
-                destination_port=53,
-                domain=domain,
-                evidence=evidence,
-                recommendations=[
-                    f"Block {domain} and its nameserver names at the resolver.",
-                    "Pivot on nameserver names and their IP addresses.",
-                    "Compare with passive DNS to measure how often the NS set changes.",
-                ],
-                references=["https://attack.mitre.org/techniques/T1568/001/"],
-                log_source="dns.log",
-                tags=["dns", "fast_flux", "double_flux"],
-            )
-        ]
-
-    @staticmethod
-    def _first_ts(records) -> float | None:
-        values = [record.ts for record in records if record.ts is not None]
-        return min(values) if values else None
-
-    @staticmethod
-    def _most_common(records, attribute: str) -> str | None:
-        counts = Counter(
-            getattr(record, attribute) for record in records if getattr(record, attribute)
-        )
-        return counts.most_common(1)[0][0] if counts else None
+            allowed_ports = {int(port) for port in self.cfg("allowed_ports", [443, 8443])}
+            if (
+                self.cfg("alert_non_standard_port", False)
+                and record.dst_port
+                and record.dst_port not in allowed_ports
+                and sni
+            ):
+                alerts.append(
+                    self.make_alert(
+                        rule_suffix="004",
+                        alert_type="tls_non_standard_port",
+                        title=f"TLS to non-standard port {record.dst_port} for {sni}",
+                        description=(
+                            f"The client negotiated TLS with {sni} on port {record.dst_port}. "
+                            "C2 frameworks often use non-standard ports to bypass egress controls."
+                        ),
+                        severity="low",
+                        confidence=0.45,
+                        timestamp=record.ts,
+                        source_ip=record.src_ip,
+                        source_port=record.src_port,
+                        destination_ip=record.dst_ip,
+                        destination_port=record.dst_port,
+                        domain=sni,
+                        server_name=sni,
+                        evidence={"sni": sni, "issuer": issuer, "ja3": record.ja3},
+                        recommendations=[
+                            "Verify whether the port is expected for this application.",
+                            "Inspect the destination IP and certificate details.",
+                        ],
+                        references=["https://attack.mitre.org/techniques/T1071/001/"],
+                        log_source="ssl.log",
+                        tags=["tls", "port"],
+                    )
+                )
+        return alerts
