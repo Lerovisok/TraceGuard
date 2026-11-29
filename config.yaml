@@ -1,20 +1,54 @@
-# TraceGuard Configuration
+# TraceGuard v0.2 configuration
+input:
+  dns: examples/dns.log
+  ssl: examples/ssl.log
+  conn: null            # optional: Zeek conn.log for flow beaconing
+
+# Domains never alerted on (exact or suffix match, eTLD+1 aware).
+allowlist:
+  - google.com
+  - microsoft.com
+  - windowsupdate.com
+  - apple.com
+  - github.com
+  - akamaiedge.net
+  - cloudflare.com
+
 thresholds:
   dns_tunneling:
-    min_subdomain_length: 50
-    min_entropy: 4.2
-    suspicious_record_types: ["TXT", "NULL"]
+    min_queries: 15            # per (source, registered domain)
+    min_unique_ratio: 0.6
+    min_label_length: 30
+    min_entropy: 3.8
+    suspicious_record_types: ["TXT", "NULL", "CNAME", "MX"]
+    min_susp_type_ratio: 0.3
+    min_encoded_ratio: 0.5
+    min_score: 0.6
   fast_flux:
-    min_ip_count: 5
+    min_ip_count: 6            # unique IPs in DNS *answers*
     max_ttl_seconds: 180
+    min_network_prefixes: 3    # distinct /16s (hosting diversity)
+    min_ns_count: 4            # double-flux hint
+    min_score: 0.7
   dga:
-    max_vowel_ratio: 0.32
     min_domain_length: 8
+    min_lexical_score: 0.6
+    min_nxdomain_count: 15     # per source IP
+    min_unique_nx_domains: 10
+    min_nxdomain_ratio: 0.3
+  beaconing:
+    min_events: 12
+    min_interval_seconds: 5
+    max_interval_seconds: 3600
+    max_jitter: 0.2            # MAD / median interval
+    min_inlier_ratio: 0.7      # deltas within +/-10% of median
+    min_span_seconds: 300
   tls_c2:
-    suspicious_snis:
-      - "*.github.io"
-      - "*.firebaseio.com"
-      - "*.azurewebsites.net"
-    letscrypt_issuer: "Let's Encrypt"
- 
- 
+    min_score: 0.5
+    min_sni_lexical_score: 0.6
+    bad_ja3: []                # add JA3 hashes from your threat intel
+  cloud_abuse:
+    min_tenant_lexical_score: 0.5
+    min_unique_subdomains: 8
+    min_score: 0.5
+    platform_suffixes: []      # extra PaaS suffixes beyond the built-in list
