@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-green)]
 
-> 🔍 **Detect modern command-and-control (C2) evasion tactics used by malware in 2025**  
+> 🔍 **Detect modern command-and-control (C2) evasion tactics used by malware in 2027**  
 > Built for SOC analysts, threat hunters, and network defenders.
 
 **TraceGuard** is an open-source tool that analyzes network logs to detect advanced C2 techniques, including:
@@ -17,7 +17,7 @@ All detections are mapped to **MITRE ATT&CK** and designed for **defensive cyber
  
 > 📚 **Want to understand how these evasion techniques work?**  
 > Read our in-depth technical guide:  
-> [How Hackers Erase Traces Using DNS Tunneling, SSL/TLS, and Fast Flux (2025)](https://data-encoder.com/hackers-erase-traces-with-dns-tunneling-ssl-tls-fast-flux-etc/)
+> [How Hackers Erase Traces Using DNS Tunneling, SSL/TLS, and Fast Flux (2027)](https://data-encoder.com/hackers-erase-traces-with-dns-tunneling-ssl-tls-fast-flux-etc/)
   
 --- 
 
