@@ -3,7 +3,7 @@
 [![许可证](https://img.shields.io/badge/许可证-MIT-蓝色.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-绿色)](https://www.python.org/)
 
-> 🔍 **检测2025年恶意软件所使用的现代命令与控制（C2）隐蔽技术**  
+> 🔍 **检测2027年恶意软件所使用的现代命令与控制（C2）隐蔽技术**  
 > 专为安全运营中心（SOC）分析师、威胁猎人和网络防御人员设计。
 
 **TraceGuard** 是一款开源工具，通过分析网络日志识别真实攻击中使用的高级C2技术，包括：
@@ -17,7 +17,7 @@
 
 > 📚 **想了解攻击者如何利用这些技术规避检测？**  
 > 阅读我们的技术分析文章：  
-> [黑客如何利用DNS隧道、SSL/TLS和Fast Flux抹去痕迹（2025）](https://data-encoder.com/hackers-erase-traces-with-dns-tunneling-ssl-tls-fast-flux-etc/)
+> [黑客如何利用DNS隧道、SSL/TLS和Fast Flux抹去痕迹（2027）](https://data-encoder.com/hackers-erase-traces-with-dns-tunneling-ssl-tls-fast-flux-etc/)
  
 --- 
 
