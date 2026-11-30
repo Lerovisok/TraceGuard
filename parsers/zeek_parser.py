@@ -23,7 +23,7 @@ def _convert(val, ztype, set_sep):
         try:
             return float(val)
         except ValueError:
-            return None
+            return None 
     if ztype in ("count", "int", "port"):
         try:
             return int(val)
